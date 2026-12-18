@@ -15,7 +15,7 @@ if __name__ == '__main__':  # generating code
 else:
   from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.acados_ocp_solver_pyx import AcadosOcpSolverCython
 
-from casadi import SX, vertcat
+from casadi import MX, SX, fmax, fmin, vertcat
 
 MODEL_NAME = 'long'
 LONG_MPC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -54,6 +54,8 @@ FCW_IDXS = T_IDXS < 5.0
 T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
+STOP_DISTANCE_MIN = 4.0
+STOP_DISTANCE_MAX_V = 5.0  # m/s (~18 km/h); STOP_DISTANCE applies at and above this speed
 MIN_X_LEAD_FACTOR = 0.5
 
 # model/radar fusion
@@ -77,15 +79,25 @@ def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
   if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.standard):
     return 1.45
   elif personality==log.LongitudinalPersonality.aggressive:
-    return 1.25
+    return 1.0
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
 def get_stopped_equivalence_factor(v_lead, brake=COMFORT_BRAKE):
   return (v_lead**2) / (2 * brake)
 
+def get_stop_distance(v_ego):
+  # 4 m at standstill, linear to STOP_DISTANCE (6 m) at STOP_DISTANCE_MAX_V, then constant.
+  # gen_long_ocp evaluates this on CasADi SX/MX (v_ego is a state), which np.interp cannot.
+  # That expression is baked into the Acados cost/constraints at code generation.
+  if isinstance(v_ego, (SX, MX)):
+    v = fmin(fmax(v_ego, 0.0), STOP_DISTANCE_MAX_V)
+    return STOP_DISTANCE_MIN + (STOP_DISTANCE - STOP_DISTANCE_MIN) * (v / STOP_DISTANCE_MAX_V)
+  v = np.clip(v_ego, 0.0, STOP_DISTANCE_MAX_V)
+  return STOP_DISTANCE_MIN + (STOP_DISTANCE - STOP_DISTANCE_MIN) * (v / STOP_DISTANCE_MAX_V)
+
 def get_safe_obstacle_distance(v_ego, t_follow):
-  return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + STOP_DISTANCE
+  return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + get_stop_distance(v_ego)
 
 def gen_long_model():
   model = AcadosModel()
@@ -319,7 +331,8 @@ class LongitudinalMpc:
 
       # smoothly fall back to the more pessimistic radar trajectory when radar requires hard braking
       x_obs_radar = radar_xv[0, 0] + get_stopped_equivalence_factor(radar_xv[0, 1], brake=max(-ACCEL_MIN, -a_lead))
-      d_hi, d_lo = (STOP_DISTANCE + get_stopped_equivalence_factor(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
+      stop_distance = get_stop_distance(v_ego)
+      d_hi, d_lo = (stop_distance + get_stopped_equivalence_factor(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
       w = np.interp(x_obs_radar, [d_lo, d_hi + 0.5], [1.0, 0.0])
 
       x_obs_fused_comfort = lead_xv[:, 0] + get_stopped_equivalence_factor(lead_xv[:, 1])
