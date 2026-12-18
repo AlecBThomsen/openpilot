@@ -1,13 +1,23 @@
 import copy
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, structs
+from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
+from opendbc.car.tesla.cluster_speed import ClusterSpeedRatio, ui_speed_ms, update_cruise_speeds
 from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, TeslaFlags
 
 from opendbc.sunnypilot.car.tesla.carstate_ext import CarStateExt
 
 ButtonType = structs.CarState.ButtonEvent.Type
+
+
+def _cluster_unit_to_ms(units: str | None) -> float | None:
+  # DI_speedUnits is "KPH"/"MPH"; DI_uiSpeedUnits is "DI_SPEED_KPH"/"DI_SPEED_MPH". 0 is MPH on both.
+  if units in ("KPH", "DI_SPEED_KPH"):
+    return CV.KPH_TO_MS
+  if units in ("MPH", "DI_SPEED_MPH"):
+    return CV.MPH_TO_MS
+  return None
 
 
 class CarState(CarStateBase, CarStateExt):
@@ -23,6 +33,9 @@ class CarState(CarStateBase, CarStateExt):
 
     self.hands_on_level = 0
     self.das_control = None
+    # True speed / displayed speed. Learned only while openpilot longitudinal is active.
+    self.cluster_ratio = ClusterSpeedRatio(dt=DT_CTRL)
+    self.v_ego_cluster_ms = None
 
   def update_autopark_state(self, autopark_state: str, cruise_enabled: bool):
     autopark_now = autopark_state in ("ACTIVE", "COMPLETE", "SELFPARK_STARTED")
@@ -39,9 +52,15 @@ class CarState(CarStateBase, CarStateExt):
     ret = structs.CarState()
     ret_sp = structs.CarStateSP()
 
-    # Vehicle speed
+    # Vehicle speed. DI_vehicleSpeed is physical kph; DI_uiSpeed is the integer cluster speed.
     ret.vEgoRaw = cp_party.vl["DI_speed"]["DI_vehicleSpeed"] * CV.KPH_TO_MS
     ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
+    ui_units = self.can_define.dv["DI_speed"]["DI_uiSpeedUnits"].get(int(cp_party.vl["DI_speed"]["DI_uiSpeedUnits"]), None)
+    v_ui_ms = ui_speed_ms(cp_party.vl["DI_speed"]["DI_uiSpeed"], _cluster_unit_to_ms(ui_units))
+    if v_ui_ms is not None:
+      self.v_ego_cluster_ms = v_ui_ms
+    if self.v_ego_cluster_ms is not None:
+      ret.vEgoCluster = self.v_ego_cluster_ms
 
     # Gas pedal
     ret.gasPressed = cp_party.vl["DI_systemStatus"]["DI_accelPedalPos"] > 0
@@ -78,10 +97,11 @@ class CarState(CarStateBase, CarStateExt):
 
     # Match panda safety cruise engaged logic
     ret.cruiseState.enabled = cruise_enabled and not self.autopark
-    if speed_units == "KPH":
-      ret.cruiseState.speed = max(cp_party.vl["DI_state"]["DI_digitalSpeed"] * CV.KPH_TO_MS, 1e-3)
-    elif speed_units == "MPH":
-      ret.cruiseState.speed = max(cp_party.vl["DI_state"]["DI_digitalSpeed"] * CV.MPH_TO_MS, 1e-3)
+    # DI_digitalSpeed is the cluster set speed. Alpha long tracks cruiseState.speed
+    # against vEgo, so scale that target by vehicle/ui. speedCluster stays the set speed.
+    ret.cruiseState.speed, ret.cruiseState.speedCluster = update_cruise_speeds(
+      cp_party.vl["DI_state"]["DI_digitalSpeed"], _cluster_unit_to_ms(speed_units), ret.vEgoRaw, v_ui_ms,
+      self.cluster_ratio, self.CP.openpilotLongitudinalControl)
     ret.cruiseState.available = cruise_state == "STANDBY" or ret.cruiseState.enabled
     ret.cruiseState.standstill = False  # This needs to be false, since we can resume from stop without sending anything special
     ret.standstill = cp_party.vl["ESP_B"]["ESP_vehicleStandstillSts"] == 1
