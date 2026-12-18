@@ -55,8 +55,16 @@ T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
 STOP_DISTANCE_MIN = 4.0
-STOP_DISTANCE_MAX_V = 5.0  # m/s (~18 km/h); STOP_DISTANCE applies at and above this speed
+STOP_DISTANCE_MAX_V = 7.0  # m/s (~25 km/h); STOP_DISTANCE applies at and above this speed
 MIN_X_LEAD_FACTOR = 0.5
+
+# Aggressive follow time. Callers that omit v_ego keep the historical 1.0 s.
+AGGRESSIVE_T_FOLLOW = 1.0
+AGGRESSIVE_T_FOLLOW_V = [8.33, 27.78]  # m/s (~30 km/h, ~100 km/h)
+AGGRESSIVE_T_FOLLOW_T = [0.85, 1.15]  # s
+AGGRESSIVE_PULLAWAY_DV = [0.5, 3.0]  # m/s, v_lead - v_ego
+AGGRESSIVE_PULLAWAY_TRIM = [0.0, 0.15]  # s removed from t_follow
+AGGRESSIVE_T_FOLLOW_MIN = 0.75  # s
 
 # model/radar fusion
 RADAR_RESIDUAL_DECAY_T = 2.0
@@ -75,11 +83,20 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
     raise NotImplementedError("Longitudinal personality not supported")
 
 
-def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
+def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard, v_ego=None, v_lead=None):
   if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.standard):
     return 1.45
   elif personality==log.LongitudinalPersonality.aggressive:
-    return 1.0
+    # Historical default when speed is unknown (code generation, report tools, tests).
+    if v_ego is None:
+      return AGGRESSIVE_T_FOLLOW
+    v_ego = float(v_ego)
+    t_follow = float(np.interp(v_ego, AGGRESSIVE_T_FOLLOW_V, AGGRESSIVE_T_FOLLOW_T))
+    # Green-light / lead pull-away. v_lead is only set for a real lead (see update).
+    if v_lead is not None and float(v_lead) > v_ego + AGGRESSIVE_PULLAWAY_DV[0]:
+      trim = float(np.interp(float(v_lead) - v_ego, AGGRESSIVE_PULLAWAY_DV, AGGRESSIVE_PULLAWAY_TRIM))
+      t_follow = max(AGGRESSIVE_T_FOLLOW_MIN, t_follow - trim)
+    return t_follow
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
@@ -88,8 +105,10 @@ def get_stopped_equivalence_factor(v_lead, brake=COMFORT_BRAKE):
 
 def get_stop_distance(v_ego):
   # 4 m at standstill, linear to STOP_DISTANCE (6 m) at STOP_DISTANCE_MAX_V, then constant.
-  # gen_long_ocp evaluates this on CasADi SX/MX (v_ego is a state), which np.interp cannot.
-  # That expression is baked into the Acados cost/constraints at code generation.
+  # Runtime-only: LongitudinalMpc.update shifts the lead obstacle by
+  # STOP_DISTANCE - get_stop_distance(v_ego). get_safe_obstacle_distance stays at the
+  # constant STOP_DISTANCE baked into the prebuilt solver, so regenerating Acados
+  # cannot apply this gap a second time. fmin/fmax cover a CasADi SX/MX v_ego.
   if isinstance(v_ego, (SX, MX)):
     v = fmin(fmax(v_ego, 0.0), STOP_DISTANCE_MAX_V)
     return STOP_DISTANCE_MIN + (STOP_DISTANCE - STOP_DISTANCE_MIN) * (v / STOP_DISTANCE_MAX_V)
@@ -97,7 +116,19 @@ def get_stop_distance(v_ego):
   return STOP_DISTANCE_MIN + (STOP_DISTANCE - STOP_DISTANCE_MIN) * (v / STOP_DISTANCE_MAX_V)
 
 def get_safe_obstacle_distance(v_ego, t_follow):
-  return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + get_stop_distance(v_ego)
+  # Constant STOP_DISTANCE matches the prebuilt Acados cost. Do not add get_stop_distance here.
+  return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + STOP_DISTANCE
+
+def _lead_is_present(lead):
+  # log.RadarState.LeadData uses `present`. Older radar leads and custom.LeadData used `status`.
+  if lead is None:
+    return False
+  for name in ("present", "status"):
+    try:
+      return bool(getattr(lead, name))
+    except AttributeError:
+      continue
+  return False
 
 def gen_long_model():
   model = AcadosModel()
@@ -344,7 +375,12 @@ class LongitudinalMpc:
     return radar_xv
 
   def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard):
-    t_follow = get_T_FOLLOW(personality)
+    v_ego = self.x0[1]
+    # process_lead invents a fast lead when none is reported. Only a real lead may
+    # shorten t_follow, otherwise that fake pull-away would always trim Aggressive.
+    lead_one = radarstate.leadOne
+    v_lead = lead_one.vLead if _lead_is_present(lead_one) else None
+    t_follow = get_T_FOLLOW(personality, v_ego, v_lead)
 
     lead_xv_0 = self.process_lead(modelV2.leadsV3[0] if modelV2 is not None else None, radarstate.leadOne)
     lead_xv_1 = self.process_lead(modelV2.leadsV3[1] if modelV2 is not None else None, radarstate.leadTwo)
@@ -352,8 +388,12 @@ class LongitudinalMpc:
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
     # and then treat that as a stopped car/obstacle at this new distance.
-    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
-    lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
+    # The prebuilt solver still targets STOP_DISTANCE (6 m). Moving the obstacle out
+    # by the difference makes the stop land on get_stop_distance(v_ego): +2 m at
+    # standstill (effective 4 m), tapering to 0 m at STOP_DISTANCE_MAX_V.
+    stop_offset = STOP_DISTANCE - get_stop_distance(v_ego)
+    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1]) + stop_offset
+    lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1]) + stop_offset
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
